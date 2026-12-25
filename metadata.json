@@ -1,0 +1,6 @@
+{
+  "name": "TokyoAnime - Unlimited Anime Streaming",
+  "description": "Stream unlimited ad-free anime series and latest episodes on TokyoAnime with Omega and Moon HD servers, fast search, episode directory, and personal watchlist.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
