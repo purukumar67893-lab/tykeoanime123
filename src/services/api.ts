@@ -62,25 +62,114 @@ export const api = {
   },
 
   // 6. Episode player details & servers
-  async getEpisodeDetails(slugOrUrl: string): Promise<EpisodeDetails> {
+  async getEpisodeDetails(slugOrUrl: string, signal?: AbortSignal): Promise<EpisodeDetails> {
     const isUrl = slugOrUrl.startsWith('http');
     const param = isUrl ? `url=${encodeURIComponent(slugOrUrl)}` : `slug=${encodeURIComponent(slugOrUrl)}`;
-    const res = await fetch(`${API_BASE}/episode?${param}`);
-    if (!res.ok) throw new Error('Failed to load episode stream');
-    return res.json();
+    const controller = new AbortController();
+    const onExternalAbort = () => controller.abort();
+    if (signal) {
+      if (signal.aborted) controller.abort();
+      else signal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+    let timedOut = false;
+    const timeoutId = window.setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, 15000);
+
+    try {
+      const res = await fetch(`${API_BASE}/episode?${param}`, { signal: controller.signal });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        throw new Error(err.error || 'Failed to load episode stream');
+      }
+      return res.json();
+    } catch (err: any) {
+      if (timedOut) {
+        throw new Error('Connection timed out while loading episode details. Please try again.');
+      }
+      throw err;
+    } finally {
+      window.clearTimeout(timeoutId);
+      if (signal) signal.removeEventListener('abort', onExternalAbort);
+    }
   },
 
-  // 7. Resolve TokyoAnime server URL to direct ad-free/non-sandbox HLS stream
-  async resolveStream(embedUrl: string, fallbackUrl?: string): Promise<import('../types/anime').ResolvedStream> {
+  // 7. Resolve server URL to direct ad-free/non-sandbox HLS or MP4 stream
+  async resolveStream(
+    embedUrl: string,
+    options?: {
+      fallbackUrl?: string;
+      allowFallback?: boolean;
+      fresh?: boolean;
+      signal?: AbortSignal;
+      timeoutMs?: number;
+    }
+  ): Promise<import('../types/anime').ResolvedStream> {
     const params = new URLSearchParams({ url: embedUrl });
-    if (fallbackUrl && fallbackUrl !== embedUrl) {
-      params.append('fallback', fallbackUrl);
+    if (options?.allowFallback && options.fallbackUrl && options.fallbackUrl !== embedUrl) {
+      params.append('fallback', options.fallbackUrl);
+      params.append('allowFallback', 'true');
     }
-    const res = await fetch(`${API_BASE}/stream?${params.toString()}`);
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({}));
-      throw new Error(err.error || 'Failed to resolve video stream');
+    if (options?.fresh) {
+      params.append('fresh', 'true');
     }
+
+    const controller = new AbortController();
+    const onExternalAbort = () => controller.abort();
+    if (options?.signal) {
+      if (options.signal.aborted) controller.abort();
+      else options.signal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+
+    let timedOut = false;
+    const timeoutId = window.setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, options?.timeoutMs ?? 15000);
+
+    try {
+      const res = await fetch(`${API_BASE}/stream?${params.toString()}`, {
+        signal: controller.signal,
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        const message = err.error || `Server unavailable (HTTP ${res.status}).`;
+        const wrapped: any = new Error(message);
+        wrapped.status = res.status;
+        if (err.code) wrapped.code = err.code;
+        if (err.remediation) wrapped.remediation = err.remediation;
+        if (Array.isArray(err.missingEnvVars)) wrapped.missingEnvVars = err.missingEnvVars;
+        throw wrapped;
+      }
+      return res.json();
+    } catch (err: any) {
+      if (timedOut) {
+        throw new Error('Stream connection timed out. Please retry or switch servers.');
+      }
+      throw err;
+    } finally {
+      window.clearTimeout(timeoutId);
+      if (options?.signal) options.signal.removeEventListener('abort', onExternalAbort);
+    }
+  },
+
+  // 7b. Authorized video provider configuration status
+  async getProvidersStatus(): Promise<{
+    anyExternalProviderConfigured: boolean;
+    adminTokenConfigured: boolean;
+    providers: Array<{
+      provider: string;
+      label: string;
+      configured: boolean;
+      signingConfigured: boolean;
+      missingEnvVars: string[];
+      optionalEnvVars: string[];
+      notes: string;
+    }>;
+  }> {
+    const res = await fetch('/api/providers/status');
+    if (!res.ok) throw new Error('Failed to load provider status');
     return res.json();
   },
 
@@ -227,12 +316,44 @@ export const storage = {
     episodeTitle: string;
   }) {
     const list = this.getHistory();
+    const existing = list.find(h => h.episodeSlug === entry.episodeSlug);
     const filtered = list.filter(h => h.episodeSlug !== entry.episodeSlug);
     filtered.unshift({
       ...entry,
+      poster: entry.poster || existing?.poster || '',
       watchedAt: Date.now(),
+      progressSeconds: existing?.progressSeconds,
+      durationSeconds: existing?.durationSeconds,
+      progressPercent: existing?.progressPercent,
     });
     localStorage.setItem(STORAGE_KEYS.HISTORY, JSON.stringify(filtered.slice(0, 60)));
+  },
+
+  saveProgress(episodeSlug: string, currentTime: number, duration: number) {
+    if (!episodeSlug || !Number.isFinite(currentTime) || !Number.isFinite(duration) || duration <= 0) {
+      return;
+    }
+    const list = this.getHistory();
+    const idx = list.findIndex(h => h.episodeSlug === episodeSlug);
+    if (idx < 0) return;
+    const pct = Math.min(100, Math.max(0, Math.round((currentTime / duration) * 100)));
+    list[idx] = {
+      ...list[idx],
+      watchedAt: Date.now(),
+      progressSeconds: currentTime,
+      durationSeconds: duration,
+      progressPercent: pct,
+    };
+    localStorage.setItem(STORAGE_KEYS.HISTORY, JSON.stringify(list));
+  },
+
+  getProgress(episodeSlug: string): { currentTime: number; duration: number } | null {
+    const entry = this.getHistory().find(h => h.episodeSlug === episodeSlug);
+    if (!entry || !entry.progressSeconds || !entry.durationSeconds) return null;
+    if (entry.progressSeconds < 5 || entry.progressSeconds > entry.durationSeconds - 15) {
+      return null;
+    }
+    return { currentTime: entry.progressSeconds, duration: entry.durationSeconds };
   },
 
   clearHistory() {

@@ -5,6 +5,26 @@ import crypto from 'crypto';
 import { fileURLToPath } from 'url';
 import * as cheerio from 'cheerio';
 import dotenv from 'dotenv';
+import {
+  getProvidersStatus,
+  resolveAuthorizedProviderSource,
+  type VideoProviderType,
+} from './server/videoProviders.ts';
+import {
+  buildAuthorizedServerPayload,
+  deleteEpisodeSource,
+  findEpisodeRecordBySlug,
+  findSourceById,
+  getAnimeRecord,
+  getCatalogSummary,
+  parseProviderPointerUrl,
+  upsertAnimeRecord,
+  upsertEpisodeRecord,
+  upsertEpisodeSource,
+  type AudioLanguage,
+  type ServerSlot,
+  type SubtitleType,
+} from './server/catalogDb.ts';
 
 dotenv.config();
 
@@ -33,6 +53,24 @@ function setCached(key: string, data: any, ttlSec: number = 300) {
   cache.set(key, { data, expiry: Date.now() + ttlSec * 1000 });
 }
 
+// Outbound fetch helper with AbortController timeout so requests never hang forever
+async function fetchWithTimeout(
+  targetUrl: string,
+  options: RequestInit = {},
+  timeoutMs = 10000
+): Promise<globalThis.Response> {
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(targetUrl, {
+      ...options,
+      signal: controller.signal,
+    });
+  } finally {
+    clearTimeout(timeoutId);
+  }
+}
+
 // Request helper with headers
 async function fetchHtml(targetUrl: string): Promise<string> {
   const headers = {
@@ -42,24 +80,13 @@ async function fetchHtml(targetUrl: string): Promise<string> {
     'Referer': GOGO_BASE,
   };
 
-  const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), 12000);
-
-  try {
-    const res = await fetch(targetUrl, {
-      headers,
-      signal: controller.signal,
-    });
-    clearTimeout(timeoutId);
-
-    if (!res.ok) {
-      throw new Error(`Fetch failed with status ${res.status} for ${targetUrl}`);
-    }
-    return await res.text();
-  } catch (err: any) {
-    clearTimeout(timeoutId);
+  const res = await fetchWithTimeout(targetUrl, { headers }, 12000);
+  if (!res.ok) {
+    const err: any = new Error(`Fetch failed with status ${res.status} for ${targetUrl}`);
+    err.status = res.status;
     throw err;
   }
+  return await res.text();
 }
 
 // Helper to extract clean slug from URL
@@ -243,6 +270,55 @@ app.get('/api/anime/details', async (req: Request, res: Response) => {
       targetUrl = `${GOGO_BASE}/anime/${slug}/`;
     }
 
+    // Check authorized catalog database first (supports multi-season, complete episode lists)
+    const catalogAnime = getAnimeRecord(slug);
+    if (catalogAnime) {
+      const sortedSeasons = [...catalogAnime.seasons].sort(
+        (a, b) => a.seasonNumber - b.seasonNumber
+      );
+      const allEpisodes = sortedSeasons.flatMap((season) =>
+        [...season.episodes]
+          .sort((a, b) => {
+            const na = parseFloat(a.episodeNumber);
+            const nb = parseFloat(b.episodeNumber);
+            if (Number.isFinite(na) && Number.isFinite(nb) && na !== nb) return na - nb;
+            return a.slug.localeCompare(b.slug);
+          })
+          .map((ep) => ({
+            number: ep.episodeNumber,
+            title: ep.title,
+            date: ep.date,
+            sub: ep.sources.some((s) => s.enabled && s.audioLanguage === 'dub')
+              ? 'Sub/Dub'
+              : 'Sub',
+            href: `/${ep.slug}/`,
+            slug: ep.slug,
+            seasonNumber: season.seasonNumber,
+          }))
+      );
+      return res.json({
+        title: catalogAnime.title,
+        slug: catalogAnime.slug,
+        href: `/anime/${catalogAnime.slug}/`,
+        poster: catalogAnime.poster || '',
+        synopsis: catalogAnime.synopsis || '',
+        genres: catalogAnime.genres || [],
+        status: catalogAnime.status || 'Unknown',
+        studio: catalogAnime.studio || 'Unknown',
+        released: catalogAnime.released || 'Unknown',
+        type: catalogAnime.type || 'TV',
+        duration: catalogAnime.duration || '24 min',
+        totalEpisodes: allEpisodes.length,
+        seasons: sortedSeasons.map((s) => ({
+          seasonNumber: s.seasonNumber,
+          title: s.title,
+          episodeCount: s.episodes.length,
+        })),
+        episodes: allEpisodes,
+        sourceOrigin: 'authorized_provider',
+      });
+    }
+
     const cacheKey = `details_${slug}`;
     const cached = getCached(cacheKey);
     if (cached) return res.json(cached);
@@ -277,20 +353,22 @@ app.get('/api/anime/details', async (req: Request, res: Response) => {
       }
     });
 
-    // Episodes list
+    // Episodes list (deduplicated, sorted ascending so all available episodes map accurately)
+    const seenEpSlugs = new Set<string>();
     const episodes: any[] = [];
     $('.eplister ul li').each((_, el) => {
       const a = $(el).find('a');
-      const href = a.attr('href') || '';
+      const href = (a.attr('href') || '').trim();
       const num = $(el).find('.epl-num').text().trim();
       const epTitle = $(el).find('.epl-title').text().trim();
       const date = $(el).find('.epl-date').text().trim();
-      const sub = $(el).find('.epl-sub').text().trim() || 'Sub';
+      const sub = $(el).find('.epl-sub').text().trim() || (slug.includes('-dub') ? 'Dub' : 'Sub');
       const epSlug = extractSlug(href);
 
-      if (href) {
+      if (href && epSlug && !seenEpSlugs.has(epSlug)) {
+        seenEpSlugs.add(epSlug);
         episodes.push({
-          number: num,
+          number: num || epSlug.match(/-episode-(\d+(?:\.\d+)?)/i)?.[1] || String(episodes.length + 1),
           title: epTitle || `Episode ${num}`,
           date,
           sub,
@@ -298,6 +376,13 @@ app.get('/api/anime/details', async (req: Request, res: Response) => {
           slug: epSlug,
         });
       }
+    });
+
+    episodes.sort((a, b) => {
+      const na = parseFloat(a.number);
+      const nb = parseFloat(b.number);
+      if (Number.isFinite(na) && Number.isFinite(nb) && na !== nb) return na - nb;
+      return 0;
     });
 
     const result = {
@@ -322,7 +407,11 @@ app.get('/api/anime/details', async (req: Request, res: Response) => {
     return res.json(result);
   } catch (error: any) {
     console.error('Error fetching anime details:', error.message);
-    return res.status(500).json({ error: 'Failed to fetch anime details', message: error.message });
+    const status = error?.status === 404 ? 404 : error?.name === 'AbortError' ? 504 : 500;
+    return res.status(status).json({
+      error: status === 404 ? 'Anime not found' : status === 504 ? 'Request timed out while loading anime details' : 'Failed to fetch anime details',
+      message: error.message,
+    });
   }
 });
 
@@ -343,6 +432,12 @@ app.get('/api/anime/episode', async (req: Request, res: Response) => {
     } else {
       slug = slug.replace(/^\/+|\/+$/g, '');
       targetUrl = `${GOGO_BASE}/${slug}/`;
+    }
+
+    // Check authorized catalog database first (Anime -> Seasons -> Episodes -> Omega/Moon/SUB/DUB/HARDSUB)
+    const catalogLookup = findEpisodeRecordBySlug(slug);
+    if (catalogLookup && catalogLookup.episode.sources.some((s) => s.enabled)) {
+      return res.json(buildAuthorizedServerPayload(catalogLookup));
     }
 
     const cacheKey = `ep_${slug}`;
@@ -393,9 +488,9 @@ app.get('/api/anime/episode', async (req: Request, res: Response) => {
     const malId = malMatch?.[1] || '';
 
     const epMatch =
-      html.match(/var\s+ep\s*=\s*['"](\d+)['"]/i) ||
-      slug.match(/-episode-(\d+)/i) ||
-      title.match(/Episode\s+(\d+)/i) ||
+      html.match(/var\s+ep\s*=\s*['"](\d+(?:\.\d+)?)['"]/i) ||
+      slug.match(/-episode-(\d+(?:\.\d+)?)/i) ||
+      title.match(/Episode\s+(\d+(?:\.\d+)?)/i) ||
       defaultEmbed.match(/ep=(\d+)/i);
     const epNum = epMatch?.[1] || '1';
 
@@ -403,14 +498,16 @@ app.get('/api/anime/episode', async (req: Request, res: Response) => {
       slug.includes('-dub-') ||
       slug.endsWith('-dub') ||
       title.toLowerCase().includes('(dub)') ||
-      html.includes('category=dub');
+      defaultEmbed.includes('category=dub');
     const category = isDub ? 'dub' : 'sub';
 
-    // Classify GogoAnime's native sources for ad-free HLS extraction
+    // Classify GogoAnime's native sources
     const gogoPrimary =
-      (defaultEmbed.includes('newplayer.php') ? defaultEmbed : '') ||
+      (defaultEmbed.includes('newplayer.php') && !defaultEmbed.includes('type=hd-2') ? defaultEmbed : '') ||
       rawServers.find((s) => s.url.includes('newplayer.php') && !s.url.includes('type=hd-2'))?.url ||
       '';
+    const gogoHd2 =
+      rawServers.find((s) => s.url.includes('type=hd-2'))?.url || '';
     const gogoAnimeId =
       rawServers.find((s) => s.url.includes('newplayer.php?anime-id='))?.url || '';
     const nativeVidmoly =
@@ -431,46 +528,171 @@ app.get('/api/anime/episode', async (req: Request, res: Response) => {
       ? `https://gogoanime.me.uk/newplayer.php?mal_id=${malId}&ep=${epNum}&category=${category}`
       : '';
 
-    // 1. Omega Server (Highest reliability ad-free direct HLS with subtitles & skip intro/outro)
+    // 1. Omega Server
     const omegaUrl =
       gogoPrimary || gogoMalFallback || gogoAnimeId || nativeVidmoly || nativeVidstreaming || defaultEmbed;
     const omegaFallback =
-      [gogoPrimary, gogoMalFallback, gogoAnimeId, nativeVidmoly, defaultEmbed].find(
+      [gogoPrimary, gogoMalFallback, gogoHd2, gogoAnimeId, nativeVidmoly, defaultEmbed].find(
         (u) => u && u !== omegaUrl
       ) || '';
 
-    // 2. Moon Server (Independent ad-free direct HLS mirror with automatic verified fallback)
+    // 2. Moon Server (Independent mirror with automatic verified fallback)
     let moonUrl = '';
     if (nativeVidmoly && nativeVidmoly !== omegaUrl) {
       moonUrl = nativeVidmoly;
+    } else if (gogoHd2 && gogoHd2 !== omegaUrl) {
+      moonUrl = gogoHd2;
     } else if (gogoAnimeId && gogoAnimeId !== omegaUrl) {
       moonUrl = gogoAnimeId;
-    } else if (gogoMalFallback && gogoMalFallback !== omegaUrl) {
-      moonUrl = gogoMalFallback;
     } else if (nativeVidstreaming && nativeVidstreaming !== omegaUrl && !nativeVidstreaming.includes('lightningflash')) {
       moonUrl = nativeVidstreaming;
     } else if (nativeMoonEmbed && nativeMoonEmbed !== omegaUrl) {
       moonUrl = nativeMoonEmbed;
+    } else if (gogoMalFallback && gogoMalFallback !== omegaUrl) {
+      moonUrl = gogoMalFallback;
     } else if (omegaUrl) {
       moonUrl = omegaUrl;
     }
     const moonFallback = omegaUrl && omegaUrl !== moonUrl ? omegaUrl : gogoMalFallback || '';
 
-    // ONLY Omega Server and Moon Server (HD-1 and HD-2 removed)
-    const servers: { name: string; url: string; fallbackUrl?: string; isDefault?: boolean }[] = [];
+    // Helper to collect unique mirrors from an episode HTML page (skips known-401 s3taku)
+    const collectMirrors = (pageHtml: string) => {
+      const $$ = cheerio.load(pageHtml);
+      const list: { name: string; url: string }[] = [];
+      const seen = new Set<string>();
+      const push = (name: string, raw: string) => {
+        if (!raw) return;
+        const clean = normalizeEmbedUrl(raw);
+        if (!clean || !isSafeExternalUrl(clean) || seen.has(clean)) return;
+        if (clean.includes('s3taku.com')) return;
+        seen.add(clean);
+        list.push({ name: name || `Server ${list.length + 1}`, url: clean });
+      };
+
+      const def = $$('#pembed iframe').attr('src') || '';
+      if (def) push('HD-1', def);
+
+      $$('select.mirror option').each((_, opt) => {
+        const val = $$(opt).attr('value');
+        const label = $$(opt).text().trim();
+        if (!val) return;
+        try {
+          const decoded = Buffer.from(val, 'base64').toString('utf-8');
+          const match = decoded.match(/src=["']([^"']+)["']/i);
+          if (match && match[1]) push(label, match[1]);
+        } catch {
+          // ignore invalid base64 option
+        }
+      });
+      return list;
+    };
+
+    const currentMirrors = collectMirrors(html);
+
+    // Check real counterpart audio page (sub <-> dub) with short timeout; never fabricate missing versions
+    const counterpartSlug = isDub
+      ? slug.replace(/-dub-episode-/i, '-episode-')
+      : slug.replace(/-episode-/i, '-dub-episode-');
+    let counterpartMirrors: { name: string; url: string }[] = [];
+    let resolvedCounterpartSlug: string | undefined;
+
+    if (counterpartSlug && counterpartSlug !== slug) {
+      const cpCacheKey = `cp_mirrors_${counterpartSlug}`;
+      const cachedCp = getCached<{ exists: boolean; mirrors: { name: string; url: string }[] }>(cpCacheKey);
+      if (cachedCp) {
+        if (cachedCp.exists) {
+          counterpartMirrors = cachedCp.mirrors;
+          resolvedCounterpartSlug = counterpartSlug;
+        }
+      } else {
+        try {
+          const cpRes = await fetchWithTimeout(
+            `${GOGO_BASE}/${counterpartSlug}/`,
+            {
+              headers: {
+                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+                Referer: GOGO_BASE,
+              },
+            },
+            4000
+          );
+          if (cpRes.ok) {
+            const cpHtml = await cpRes.text();
+            const extracted = collectMirrors(cpHtml);
+            const hasRealCounterpart = extracted.length > 0 && cpHtml.includes('pembed');
+            setCached(cpCacheKey, { exists: hasRealCounterpart, mirrors: extracted }, 600);
+            if (hasRealCounterpart) {
+              counterpartMirrors = extracted;
+              resolvedCounterpartSlug = counterpartSlug;
+            }
+          } else {
+            setCached(cpCacheKey, { exists: false, mirrors: [] }, 600);
+          }
+        } catch {
+          // counterpart check timed out or unavailable; skip gracefully
+        }
+      }
+    }
+
+    const toGroupItems = (
+      mirrors: { name: string; url: string }[],
+      cat: 'sub' | 'dub' | 'hardsub',
+      epSlug: string,
+      onlyDirect?: (u: string, n: string) => boolean
+    ) => {
+      const filtered = mirrors.filter((m) => {
+        if (m.url.includes('bysesayeveum') || m.url.includes('filemoon')) return false;
+        return onlyDirect ? onlyDirect(m.url, m.name) : true;
+      });
+      return filtered.map((m, idx) => ({
+        id: `${cat}-${idx + 1}`,
+        label: `Server ${idx + 1}`,
+        name: m.name || `Server ${idx + 1}`,
+        category: cat,
+        url: m.url,
+        episodeSlug: epSlug,
+        isDistinct: true,
+      }));
+    };
+
+    const isHardSubMirror = (u: string) =>
+      u.includes('vidmoly') || u.includes('player.php?m3u8=');
+
+    const subSourceMirrors = isDub ? counterpartMirrors : currentMirrors;
+    const subSourceSlug = isDub ? (resolvedCounterpartSlug || slug) : slug;
+    const dubSourceMirrors = isDub ? currentMirrors : counterpartMirrors;
+    const dubSourceSlug = isDub ? slug : (resolvedCounterpartSlug || slug);
+
+    const subGroup = toGroupItems(subSourceMirrors, 'sub', subSourceSlug, (u) => !isHardSubMirror(u));
+    const dubGroup = toGroupItems(dubSourceMirrors, 'dub', dubSourceSlug, (u) => !isHardSubMirror(u));
+    const hardSubGroup = toGroupItems(currentMirrors, 'hardsub', slug, (u) => isHardSubMirror(u));
+
+    // Keep ONLY Omega Server and Moon Server in `servers` for backward compatibility
+    const servers: {
+      id: 'omega' | 'moon';
+      name: string;
+      url: string;
+      fallbackUrl?: string;
+      isDefault?: boolean;
+      isDistinct: boolean;
+    }[] = [];
     if (omegaUrl) {
       servers.push({
+        id: 'omega',
         name: 'Omega Server',
         url: omegaUrl,
         ...(omegaFallback ? { fallbackUrl: omegaFallback } : {}),
         isDefault: true,
+        isDistinct: true,
       });
     }
     if (moonUrl) {
       servers.push({
+        id: 'moon',
         name: 'Moon Server',
         url: moonUrl,
         ...(moonFallback ? { fallbackUrl: moonFallback } : {}),
+        isDistinct: !omegaUrl || moonUrl !== omegaUrl,
       });
     }
 
@@ -489,9 +711,19 @@ app.get('/api/anime/episode', async (req: Request, res: Response) => {
     const result = {
       title,
       slug,
+      episodeId: slug,
+      animeId: seriesSlug || undefined,
+      episodeNumber: epNum,
+      subType: category,
+      ...(resolvedCounterpartSlug ? { counterpartSlug: resolvedCounterpartSlug } : {}),
       href: targetUrl,
       currentEmbed: omegaUrl || moonUrl || '',
       servers,
+      serverGroups: {
+        sub: subGroup,
+        dub: dubGroup,
+        hardSub: hardSubGroup,
+      },
       prevEpisode: prevEpUrl ? { href: prevEpUrl, slug: extractSlug(prevEpUrl) } : null,
       nextEpisode: nextEpUrl ? { href: nextEpUrl, slug: extractSlug(nextEpUrl) } : null,
       series: allEpisodesUrl ? { href: allEpisodesUrl, slug: seriesSlug, title: seriesTitle } : null,
@@ -501,7 +733,12 @@ app.get('/api/anime/episode', async (req: Request, res: Response) => {
     return res.json(result);
   } catch (error: any) {
     console.error('Error fetching episode:', error.message);
-    return res.status(500).json({ error: 'Failed to fetch episode details', message: error.message });
+    const status = error?.status === 404 ? 404 : error?.name === 'AbortError' ? 504 : 500;
+    return res.status(status).json({
+      error: status === 404 ? 'Episode not found' : status === 504 ? 'Request timed out while loading episode' : 'Failed to fetch episode details',
+      message: error.message,
+      servers: [],
+    });
   }
 });
 
@@ -560,197 +797,779 @@ function buildHlsProxyUrl(targetUrl: string, referer: string): string {
   return `/api/proxy/hls?url=${encodeURIComponent(targetUrl)}&ref=${encodeURIComponent(referer)}`;
 }
 
-// Quick pre-flight verification that a direct m3u8 playlist is reachable (avoids 403/dead CDN mirrors)
-async function verifyM3u8Reachable(m3u8Url: string, referer: string, ua: string): Promise<boolean> {
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 3500);
+// Verify an HLS stream end-to-end: master playlist -> variant playlist -> first segment headers
+async function verifyHlsPlayable(
+  m3u8Url: string,
+  referer: string,
+  ua: string,
+  timeoutMs = 4500
+): Promise<{
+  ok: boolean;
+  stage: 'master' | 'playlist' | 'segment';
+  status?: number;
+  cdnHost?: string;
+}> {
+  let origin = '';
   try {
-    const origin = new URL(referer).origin;
-    const r = await fetch(m3u8Url, {
-      headers: {
-        'User-Agent': ua,
-        Referer: `${origin}/`,
-        Origin: origin,
-      },
-      signal: controller.signal,
-    });
-    clearTimeout(timeout);
-    if (!r.ok) return false;
-    const snippet = (await r.text()).trimStart();
-    return snippet.startsWith('#EXTM3U');
+    origin = new URL(referer).origin;
   } catch {
-    clearTimeout(timeout);
-    return false;
+    return { ok: false, stage: 'master' };
+  }
+  const reqHeaders = {
+    'User-Agent': ua,
+    Referer: `${origin}/`,
+    Origin: origin,
+    Accept: '*/*',
+  };
+
+  const firstMediaLine = (text: string, baseUrl: string): string | null => {
+    const lines = text.split(/\r?\n/);
+    for (const raw of lines) {
+      const line = raw.trim();
+      if (!line || line.startsWith('#')) continue;
+      try {
+        return new URL(line, baseUrl).toString();
+      } catch {
+        continue;
+      }
+    }
+    return null;
+  };
+
+  try {
+    const masterRes = await fetchWithTimeout(m3u8Url, { headers: reqHeaders }, timeoutMs);
+    if (!masterRes.ok) {
+      return { ok: false, stage: 'master', status: masterRes.status, cdnHost: new URL(m3u8Url).host };
+    }
+    const masterText = (await masterRes.text()).trimStart();
+    if (!masterText.startsWith('#EXTM3U')) {
+      return { ok: false, stage: 'master', status: masterRes.status, cdnHost: new URL(m3u8Url).host };
+    }
+
+    const nextUrl = firstMediaLine(masterText, m3u8Url);
+    if (!nextUrl || !isSafeExternalUrl(nextUrl)) {
+      return { ok: false, stage: 'master', status: masterRes.status, cdnHost: new URL(m3u8Url).host };
+    }
+
+    let segmentUrl = nextUrl;
+    const isVariantPlaylist =
+      masterText.includes('#EXT-X-STREAM-INF') || nextUrl.toLowerCase().split('?')[0].endsWith('.m3u8');
+
+    if (isVariantPlaylist) {
+      const childRes = await fetchWithTimeout(nextUrl, { headers: reqHeaders }, timeoutMs);
+      if (!childRes.ok) {
+        return { ok: false, stage: 'playlist', status: childRes.status, cdnHost: new URL(nextUrl).host };
+      }
+      const childText = (await childRes.text()).trimStart();
+      if (!childText.startsWith('#EXTM3U')) {
+        return { ok: false, stage: 'playlist', status: childRes.status, cdnHost: new URL(nextUrl).host };
+      }
+      const seg = firstMediaLine(childText, nextUrl);
+      if (!seg || !isSafeExternalUrl(seg)) {
+        return { ok: false, stage: 'playlist', status: childRes.status, cdnHost: new URL(nextUrl).host };
+      }
+      segmentUrl = seg;
+    }
+
+    // Probe the first media segment headers (abort body immediately after status arrives)
+    const segController = new AbortController();
+    const segTimeout = setTimeout(() => segController.abort(), timeoutMs);
+    try {
+      const segRes = await fetch(segmentUrl, {
+        headers: reqHeaders,
+        signal: segController.signal,
+      });
+      const ok = segRes.ok || segRes.status === 206;
+      const cdnHost = new URL(segmentUrl).host;
+      segController.abort();
+      return { ok, stage: 'segment', status: segRes.status, cdnHost };
+    } finally {
+      clearTimeout(segTimeout);
+    }
+  } catch {
+    return { ok: false, stage: 'master' };
   }
 }
 
-async function resolveSingleStream(rawUrl: string, ua: string): Promise<any | null> {
-  if (!rawUrl || !isSafeExternalUrl(rawUrl)) return null;
+// Keep lightweight alias for master-only checks
+async function verifyM3u8Reachable(
+  m3u8Url: string,
+  referer: string,
+  ua: string,
+  timeoutMs = 4000
+): Promise<{ ok: boolean; status?: number }> {
+  const res = await verifyHlsPlayable(m3u8Url, referer, ua, timeoutMs);
+  return { ok: res.ok, status: res.status };
+}
 
-  // Case 1: Direct Vidstreaming player.php?m3u8=...
+type StreamResolveResult =
+  | { ok: true; stream: any }
+  | { ok: false; status: number; code: string; error: string };
+
+async function resolveSingleStream(rawUrl: string, ua: string): Promise<StreamResolveResult> {
+  if (!rawUrl || !isSafeExternalUrl(rawUrl)) {
+    return { ok: false, status: 400, code: 'INVALID_URL', error: 'Invalid server stream URL.' };
+  }
+
+  // Case 0: Direct MP4 or direct HLS (.m3u8) URL
+  const lowerRaw = rawUrl.toLowerCase().split('?')[0];
+  if (lowerRaw.endsWith('.mp4')) {
+    return {
+      ok: true,
+      stream: {
+        type: 'mp4' as const,
+        videoUrl: rawUrl,
+        streamMode: 'direct' as const,
+        tracks: [],
+      },
+    };
+  }
+  if (lowerRaw.endsWith('.m3u8')) {
+    const ref = `${new URL(rawUrl).origin}/`;
+    const check = await verifyM3u8Reachable(rawUrl, ref, ua);
+    const proxyUrl = buildHlsProxyUrl(rawUrl, ref);
+    return {
+      ok: true,
+      stream: {
+        type: 'hls' as const,
+        hlsUrl: check.ok ? proxyUrl : rawUrl,
+        ...(check.ok ? { fallbackHlsUrl: rawUrl } : {}),
+        streamMode: check.ok ? ('proxy' as const) : ('direct' as const),
+        proxyReachable: check.ok,
+        tracks: [],
+      },
+    };
+  }
+
+  // Case 1: Direct Vidstreaming player.php?m3u8=... -> always native HLS (never sandboxed iframe)
   if (rawUrl.includes('player.php') && rawUrl.includes('m3u8=')) {
     const parsed = new URL(rawUrl);
     const m3u8 = parsed.searchParams.get('m3u8') || '';
     const subtitle = parsed.searchParams.get('subtitle') || '';
     if (m3u8 && isSafeExternalUrl(m3u8)) {
       const ref = `${parsed.origin}/`;
-      const ok = await verifyM3u8Reachable(m3u8, ref, ua);
-      if (!ok) return null;
+      const check = await verifyM3u8Reachable(m3u8, ref, ua);
       const tracks =
         subtitle && isSafeExternalUrl(subtitle)
           ? [{ file: buildHlsProxyUrl(subtitle, ref), label: 'English', kind: 'captions', default: true }]
           : [];
       return {
-        type: 'hls' as const,
-        hlsUrl: buildHlsProxyUrl(m3u8, ref),
-        tracks,
+        ok: true,
+        stream: {
+          type: 'hls' as const,
+          hlsUrl: check.ok ? buildHlsProxyUrl(m3u8, ref) : m3u8,
+          ...(check.ok ? { fallbackHlsUrl: m3u8 } : {}),
+          streamMode: check.ok ? ('proxy' as const) : ('direct' as const),
+          proxyReachable: check.ok,
+          tracks,
+        },
       };
     }
-    return null;
+    return { ok: false, status: 502, code: 'NO_STREAM', error: 'No playable HLS source found on this mirror.' };
   }
 
-  // Case 2: Vidmoly -> extract direct ad-free m3u8 and pre-flight verify reachability
+  // Case 2: Vidmoly -> extract direct m3u8 and retry edge check once (never fall back to sandboxed iframe)
   if (rawUrl.includes('vidmoly')) {
-    const vmRes = await fetch(rawUrl, {
-      headers: { 'User-Agent': ua, Referer: `${GOGO_BASE}/` },
-    });
-    if (!vmRes.ok) return null;
-    const vmHtml = await vmRes.text();
-    const m3u8Match = vmHtml.match(/https?:\/\/[^"'\s\\]+\.m3u8[^"'\s\\]*/i);
-    if (m3u8Match && m3u8Match[0] && isSafeExternalUrl(m3u8Match[0])) {
-      const ref = `${new URL(rawUrl).origin}/`;
-      const ok = await verifyM3u8Reachable(m3u8Match[0], ref, ua);
-      if (!ok) return null;
+    try {
+      const vmRes = await fetchWithTimeout(
+        rawUrl,
+        { headers: { 'User-Agent': ua, Referer: `${GOGO_BASE}/` } },
+        9000
+      );
+      if (!vmRes.ok) {
+        return {
+          ok: false,
+          status: 502,
+          code: 'UPSTREAM_ERROR',
+          error: `Moon server mirror returned HTTP ${vmRes.status}.`,
+        };
+      }
+      const vmHtml = await vmRes.text();
+      const m3u8Match = vmHtml.match(/https?:\/\/[^"'\s\\]+\.m3u8[^"'\s\\]*/i);
+      const mp4Match = vmHtml.match(/https?:\/\/[^"'\s\\]+\.mp4[^"'\s\\]*/i);
       const posterMatch = vmHtml.match(/image\s*:\s*["'](https?:\/\/[^"']+)["']/i);
+      const ref = `${new URL(rawUrl).origin}/`;
+
+      if (m3u8Match && m3u8Match[0] && isSafeExternalUrl(m3u8Match[0])) {
+        let check = await verifyHlsPlayable(m3u8Match[0], ref, ua, 4500);
+        if (!check.ok && check.stage === 'master' && check.status !== 403) {
+          check = await verifyHlsPlayable(m3u8Match[0], ref, ua, 4500);
+        }
+        if (check.ok) {
+          return {
+            ok: true,
+            stream: {
+              type: 'hls' as const,
+              hlsUrl: buildHlsProxyUrl(m3u8Match[0], ref),
+              fallbackHlsUrl: m3u8Match[0],
+              streamMode: 'proxy' as const,
+              proxyReachable: true,
+              verifiedPlayable: true,
+              tracks: [],
+              poster: posterMatch?.[1] || undefined,
+            },
+          };
+        }
+        const stageLabel =
+          check.stage === 'segment'
+            ? 'video segments were'
+            : check.stage === 'playlist'
+              ? 'variant playlist was'
+              : 'stream playlist was';
+        return {
+          ok: false,
+          status: 502,
+          code: check.status === 403 ? 'CDN_FORBIDDEN' : 'CDN_UNREACHABLE',
+          error: check.status
+            ? `Moon Server ${stageLabel} rejected by ${check.cdnHost || 'the video host'} (HTTP ${check.status}).`
+            : 'Moon Server stream playlist is temporarily unreachable.',
+        };
+      }
+
+      if (mp4Match && mp4Match[0] && isSafeExternalUrl(mp4Match[0])) {
+        return {
+          ok: true,
+          stream: {
+            type: 'mp4' as const,
+            videoUrl: mp4Match[0],
+            streamMode: 'direct' as const,
+            tracks: [],
+            poster: posterMatch?.[1] || undefined,
+          },
+        };
+      }
+
       return {
-        type: 'hls' as const,
-        hlsUrl: buildHlsProxyUrl(m3u8Match[0], ref),
-        tracks: [],
-        poster: posterMatch?.[1] || undefined,
+        ok: false,
+        status: 502,
+        code: 'NO_STREAM',
+        error: 'No compatible HLS or MP4 video source was found on this mirror.',
       };
+    } catch (err: any) {
+      if (err?.name === 'AbortError') {
+        return { ok: false, status: 504, code: 'TIMEOUT', error: 'Server timed out while loading the video source.' };
+      }
+      return { ok: false, status: 502, code: 'NETWORK_ERROR', error: 'Could not reach the video mirror server.' };
     }
-    return null;
   }
 
-  // Case 3: newplayer.php / megaplay.buzz -> unwrap & decrypt direct ad-free HLS + VTT subtitles
+  // Case 3: newplayer.php / megaplay.buzz -> unwrap & decrypt direct ad-free HLS + VTT subtitles (100% sandbox-free)
   if (rawUrl.includes('newplayer.php') || rawUrl.includes('megaplay.buzz')) {
     let playerUrl = rawUrl;
     let playerReferer = `${GOGO_BASE}/`;
 
-    if (rawUrl.includes('newplayer.php')) {
-      const npRes = await fetch(rawUrl, {
-        headers: { 'User-Agent': ua, Referer: `${GOGO_BASE}/` },
-      });
-      if (!npRes.ok) return null;
-      const npHtml = await npRes.text();
-      const innerMatch = npHtml.match(/<iframe[^>]*src=["']([^"']+)["']/i);
-      if (!innerMatch || !innerMatch[1]) return null;
-      playerUrl = innerMatch[1].replace(/&amp;/g, '&');
-      playerReferer = `${new URL(rawUrl).origin}/`;
-    }
-
-    if (!isSafeExternalUrl(playerUrl)) return null;
-
-    const mpRes = await fetch(playerUrl, {
-      headers: { 'User-Agent': ua, Referer: playerReferer },
-    });
-    const mpHtml = await mpRes.text();
-    const dataIdMatch = mpHtml.match(/data-id=["'](\d+)["']/i);
-    if (!dataIdMatch || !dataIdMatch[1]) return null;
-
-    const hostOrigin = new URL(playerUrl).origin;
-    const sourcesRes = await fetch(
-      `${hostOrigin}/stream/getSources?id=${encodeURIComponent(dataIdMatch[1])}`,
-      {
-        headers: {
-          'User-Agent': ua,
-          Referer: `${hostOrigin}/`,
-          'X-Requested-With': 'XMLHttpRequest',
-        },
+    try {
+      if (rawUrl.includes('newplayer.php')) {
+        const npRes = await fetchWithTimeout(
+          rawUrl,
+          { headers: { 'User-Agent': ua, Referer: `${GOGO_BASE}/` } },
+          8000
+        );
+        if (!npRes.ok) {
+          return {
+            ok: false,
+            status: 502,
+            code: 'UPSTREAM_ERROR',
+            error: `Video server returned HTTP ${npRes.status}.`,
+          };
+        }
+        const npHtml = await npRes.text();
+        const innerMatch = npHtml.match(/<iframe[^>]*src=["']([^"']+)["']/i);
+        if (!innerMatch || !innerMatch[1]) {
+          return {
+            ok: false,
+            status: 502,
+            code: 'NO_STREAM',
+            error: 'No video player source was provided for this episode on this server.',
+          };
+        }
+        playerUrl = innerMatch[1].replace(/&amp;/g, '&');
+        playerReferer = `${new URL(rawUrl).origin}/`;
       }
-    );
 
-    if (!sourcesRes.ok) return null;
+      if (!isSafeExternalUrl(playerUrl)) {
+        return { ok: false, status: 502, code: 'INVALID_URL', error: 'Mirror returned an invalid player URL.' };
+      }
 
-    const data: any = await sourcesRes.json();
-    let m3u8Url = '';
-    if (data.enc) {
-      const decrypted = decryptMegaPlayEnc(data.enc);
-      if (decrypted?.file) m3u8Url = decrypted.file;
-    } else if (Array.isArray(data.sources) && data.sources[0]?.file) {
-      m3u8Url = data.sources[0].file;
-    } else if (data.sources?.file) {
-      m3u8Url = data.sources.file;
+      if (!playerUrl.includes('megaplay.buzz')) {
+        return {
+          ok: false,
+          status: 502,
+          code: 'UNSUPPORTED_HOST',
+          error: 'This server mirror is unavailable for direct playback on this episode.',
+        };
+      }
+
+      const mpRes = await fetchWithTimeout(
+        playerUrl,
+        { headers: { 'User-Agent': ua, Referer: playerReferer } },
+        8000
+      );
+      if (!mpRes.ok) {
+        return {
+          ok: false,
+          status: 502,
+          code: 'UPSTREAM_ERROR',
+          error: `Video host returned HTTP ${mpRes.status}.`,
+        };
+      }
+      const mpHtml = await mpRes.text();
+      const dataIdMatch = mpHtml.match(/data-id=["'](\d+)["']/i);
+      if (!dataIdMatch || !dataIdMatch[1]) {
+        return {
+          ok: false,
+          status: 502,
+          code: 'NO_STREAM',
+          error: 'Video source ID could not be found for this episode.',
+        };
+      }
+
+      const hostOrigin = new URL(playerUrl).origin;
+      const sourcesRes = await fetchWithTimeout(
+        `${hostOrigin}/stream/getSources?id=${encodeURIComponent(dataIdMatch[1])}`,
+        {
+          headers: {
+            'User-Agent': ua,
+            Referer: `${hostOrigin}/`,
+            'X-Requested-With': 'XMLHttpRequest',
+          },
+        },
+        8000
+      );
+
+      if (!sourcesRes.ok) {
+        return {
+          ok: false,
+          status: 502,
+          code: 'UPSTREAM_ERROR',
+          error: `Stream source endpoint returned HTTP ${sourcesRes.status}.`,
+        };
+      }
+
+      const data: any = await sourcesRes.json();
+      let mediaUrl = '';
+      if (data.enc) {
+        const decrypted = decryptMegaPlayEnc(data.enc);
+        if (decrypted?.file) mediaUrl = decrypted.file;
+      } else if (Array.isArray(data.sources) && data.sources[0]?.file) {
+        mediaUrl = data.sources[0].file;
+      } else if (data.sources?.file) {
+        mediaUrl = data.sources.file;
+      }
+
+      if (!mediaUrl || !isSafeExternalUrl(mediaUrl)) {
+        return {
+          ok: false,
+          status: 502,
+          code: 'NO_STREAM',
+          error: 'Video server did not return a playable media URL.',
+        };
+      }
+
+      const ref = `${hostOrigin}/`;
+      const poster = typeof data.image === 'string' ? data.image : undefined;
+      const tracks = Array.isArray(data.tracks)
+        ? data.tracks
+            .filter(
+              (t: any) =>
+                t &&
+                typeof t.file === 'string' &&
+                t.kind !== 'thumbnails' &&
+                isSafeExternalUrl(t.file)
+            )
+            .map((t: any) => ({
+              file: buildHlsProxyUrl(t.file, ref),
+              label: t.label || 'Subtitle',
+              kind: t.kind || 'captions',
+              default: Boolean(t.default),
+            }))
+        : [];
+
+      if (mediaUrl.toLowerCase().split('?')[0].endsWith('.mp4')) {
+        return {
+          ok: true,
+          stream: {
+            type: 'mp4' as const,
+            videoUrl: mediaUrl,
+            streamMode: 'direct' as const,
+            tracks,
+            intro: data.intro || null,
+            outro: data.outro || null,
+            poster,
+          },
+        };
+      }
+
+      const proxyUrl = buildHlsProxyUrl(mediaUrl, ref);
+      // Verify whether server proxy can fetch the full HLS chain (master -> playlist -> segment);
+      // if blocked by upstream CDN (e.g. HTTP 403), return the direct ACAO:* m3u8 URL without advertising a broken proxy fallback.
+      const check = await verifyHlsPlayable(mediaUrl, ref, ua, 4000);
+
+      return {
+        ok: true,
+        stream: {
+          type: 'hls' as const,
+          hlsUrl: check.ok ? proxyUrl : mediaUrl,
+          ...(check.ok ? { fallbackHlsUrl: mediaUrl } : {}),
+          streamMode: check.ok ? ('proxy' as const) : ('direct' as const),
+          proxyReachable: check.ok,
+          verifiedPlayable: check.ok,
+          ...(check.status && !check.ok ? { upstreamStatus: check.status } : {}),
+          tracks,
+          intro: data.intro || null,
+          outro: data.outro || null,
+          poster,
+        },
+      };
+    } catch (err: any) {
+      if (err?.name === 'AbortError') {
+        return { ok: false, status: 504, code: 'TIMEOUT', error: 'Server timed out while resolving the video stream.' };
+      }
+      return { ok: false, status: 502, code: 'NETWORK_ERROR', error: 'Network error while connecting to the video server.' };
     }
-
-    if (!m3u8Url || !isSafeExternalUrl(m3u8Url)) return null;
-
-    const ref = `${hostOrigin}/`;
-    const tracks = Array.isArray(data.tracks)
-      ? data.tracks
-          .filter(
-            (t: any) =>
-              t &&
-              typeof t.file === 'string' &&
-              t.kind !== 'thumbnails' &&
-              isSafeExternalUrl(t.file)
-          )
-          .map((t: any) => ({
-            file: buildHlsProxyUrl(t.file, ref),
-            label: t.label || 'Subtitle',
-            kind: t.kind || 'captions',
-            default: Boolean(t.default),
-          }))
-      : [];
-
-    return {
-      type: 'hls' as const,
-      hlsUrl: buildHlsProxyUrl(m3u8Url, ref),
-      tracks,
-      intro: data.intro || null,
-      outro: data.outro || null,
-      poster: typeof data.image === 'string' ? data.image : undefined,
-    };
   }
 
-  // Fallback for non-sandbox native embed
   return {
-    type: 'iframe' as const,
-    iframeUrl: rawUrl,
+    ok: false,
+    status: 502,
+    code: 'UNSUPPORTED_HOST',
+    error: 'This server mirror format is not supported for direct playback.',
   };
 }
 
-// 6b. Resolve server URL -> Direct ad-free & sandbox-free HLS stream (with automatic verified fallback)
+// 6b. Resolve server URL (authorized provider asset OR direct HTTPS URL)
 app.get('/api/anime/stream', async (req: Request, res: Response) => {
   const rawUrl = ((req.query.url as string) || '').trim();
+  const queryEpSlug = ((req.query.episodeSlug as string) || '').trim();
+  const querySourceId = ((req.query.sourceId as string) || '').trim();
   const fallbackUrl = ((req.query.fallback as string) || '').trim();
-  if (!rawUrl || !isSafeExternalUrl(rawUrl)) {
-    return res.status(400).json({ error: 'Valid stream URL required' });
+  const allowFallback = req.query.allowFallback === 'true';
+  const skipCache = req.query.fresh === 'true';
+
+  // Authorized provider pointer resolution (supports fresh signed URL regeneration on retry)
+  const pointer =
+    parseProviderPointerUrl(rawUrl) ||
+    (queryEpSlug && querySourceId
+      ? { episodeSlug: queryEpSlug, sourceId: querySourceId }
+      : null);
+
+  if (pointer) {
+    const found = findSourceById(pointer.episodeSlug, pointer.sourceId);
+    if (!found) {
+      return res.status(404).json({
+        error: `No authorized video source "${pointer.sourceId}" is mapped to episode "${pointer.episodeSlug}".`,
+        code: 'ASSET_NOT_FOUND',
+        remediation: 'Verify the episode slug and source mapping in your catalog database.',
+      });
+    }
+
+    const authCacheKey = `auth_stream_${pointer.episodeSlug}_${pointer.sourceId}`;
+    if (!skipCache) {
+      const cached = getCached(authCacheKey);
+      if (cached) return res.json(cached);
+    }
+
+    try {
+      const resolved = await resolveAuthorizedProviderSource(found.source);
+      if (!resolved.ok) {
+        return res.status(resolved.status).json({
+          error: resolved.error,
+          code: resolved.code,
+          provider: resolved.provider,
+          ...(resolved.missingEnvVars ? { missingEnvVars: resolved.missingEnvVars } : {}),
+          ...(resolved.remediation ? { remediation: resolved.remediation } : {}),
+        });
+      }
+
+      if (resolved.stream.verifiedPlayable) {
+        setCached(authCacheKey, resolved.stream, 60);
+      }
+      return res.json(resolved.stream);
+    } catch (err: any) {
+      console.error('Error resolving authorized provider stream:', err?.message || err);
+      return res.status(500).json({
+        error: 'Failed to resolve authorized video stream.',
+        code: 'INTERNAL_ERROR',
+      });
+    }
   }
 
-  const cacheKey = `stream_${rawUrl}_${fallbackUrl}`;
-  const cached = getCached(cacheKey);
-  if (cached) return res.json(cached);
+  if (!rawUrl || !isSafeExternalUrl(rawUrl)) {
+    return res.status(400).json({ error: 'Valid stream URL required', code: 'INVALID_URL' });
+  }
+
+  const cacheKey = `stream_v5_${allowFallback ? 'fb' : 'strict'}_${rawUrl}_${allowFallback ? fallbackUrl : ''}`;
+  if (!skipCache) {
+    const cached = getCached(cacheKey);
+    if (cached) return res.json(cached);
+  }
 
   const ua =
     'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
 
   try {
-    let resolved = await resolveSingleStream(rawUrl, ua);
-    if (!resolved && fallbackUrl && fallbackUrl !== rawUrl && isSafeExternalUrl(fallbackUrl)) {
-      resolved = await resolveSingleStream(fallbackUrl, ua);
+    let result = await resolveSingleStream(rawUrl, ua);
+    if (
+      !result.ok &&
+      allowFallback &&
+      fallbackUrl &&
+      fallbackUrl !== rawUrl &&
+      isSafeExternalUrl(fallbackUrl)
+    ) {
+      result = await resolveSingleStream(fallbackUrl, ua);
     }
 
-    if (!resolved) {
-      return res.status(502).json({ error: 'Video stream temporarily unavailable for this mirror' });
+    if (!result.ok) {
+      return res.status(result.status).json({
+        error: result.error,
+        code: result.code,
+      });
     }
 
-    setCached(cacheKey, resolved, 180);
-    return res.json(resolved);
+    // Only cache short-lived verified streams (prevents serving expired signed URLs)
+    setCached(cacheKey, result.stream, 120);
+    return res.json(result.stream);
   } catch (err: any) {
     console.error('Error resolving stream:', err.message);
-    return res.status(500).json({ error: 'Failed to resolve video stream' });
+    return res.status(500).json({ error: 'Failed to resolve video stream', code: 'INTERNAL_ERROR' });
   }
+});
+
+// 6b-2. Authorized Video Provider Status & Catalog Management Endpoints
+const VALID_PROVIDERS = new Set<VideoProviderType>([
+  'mux',
+  'cloudflare_stream',
+  'cloudfront_s3',
+  'custom_hls',
+  'direct',
+]);
+const VALID_SLOTS = new Set<ServerSlot>(['omega', 'moon', 'extra']);
+const VALID_AUDIO = new Set<AudioLanguage>(['sub', 'dub']);
+const VALID_SUBTYPES = new Set<SubtitleType>(['softsub', 'hardsub', 'none']);
+
+function requireCatalogAdmin(req: Request, res: Response, next: any) {
+  const configuredToken = (process.env.CATALOG_ADMIN_TOKEN || '').trim();
+  if (configuredToken) {
+    const header = String(req.headers.authorization || '');
+    const provided = header.startsWith('Bearer ') ? header.slice(7).trim() : '';
+    const a = Buffer.from(provided, 'utf8');
+    const b = Buffer.from(configuredToken, 'utf8');
+    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+      return res.status(401).json({
+        error: 'Unauthorized. Valid CATALOG_ADMIN_TOKEN Bearer header required.',
+        code: 'UNAUTHORIZED',
+      });
+    }
+    return next();
+  }
+
+  // Without CATALOG_ADMIN_TOKEN, allow mutations only from loopback addresses in dev
+  const remoteIp = (req.socket?.remoteAddress || '').replace('::ffff:', '');
+  const isLoopback = remoteIp === '127.0.0.1' || remoteIp === '::1';
+  if (!isProd && isLoopback) {
+    return next();
+  }
+  return res.status(403).json({
+    error: 'Catalog modifications require CATALOG_ADMIN_TOKEN to be configured.',
+    code: 'ADMIN_TOKEN_REQUIRED',
+  });
+}
+
+app.get('/api/providers/status', (_req: Request, res: Response) => {
+  const providers = getProvidersStatus();
+  const anyExternalConfigured = providers.some(
+    (p) => p.provider !== 'direct' && p.configured
+  );
+  return res.json({
+    anyExternalProviderConfigured: anyExternalConfigured,
+    adminTokenConfigured: Boolean((process.env.CATALOG_ADMIN_TOKEN || '').trim()),
+    providers,
+  });
+});
+
+app.get('/api/providers/catalog', (_req: Request, res: Response) => {
+  return res.json(getCatalogSummary());
+});
+
+app.get('/api/providers/catalog/:animeSlug', (req: Request, res: Response) => {
+  const anime = getAnimeRecord(String(req.params.animeSlug || ''));
+  if (!anime) {
+    return res.status(404).json({ error: 'Anime not found in authorized catalog.' });
+  }
+  return res.json(anime);
+});
+
+app.post('/api/providers/catalog/anime', requireCatalogAdmin, (req: Request, res: Response) => {
+  const { slug, title, poster, synopsis, genres, status, studio, released, type, duration } =
+    req.body || {};
+  if (typeof slug !== 'string' || !slug.trim() || typeof title !== 'string' || !title.trim()) {
+    return res.status(400).json({ error: 'Both "slug" and "title" strings are required.' });
+  }
+  const saved = upsertAnimeRecord({
+    slug,
+    title,
+    poster,
+    synopsis,
+    genres,
+    status,
+    studio,
+    released,
+    type,
+    duration,
+  });
+  return res.status(201).json(saved);
+});
+
+app.post(
+  '/api/providers/catalog/:animeSlug/episodes',
+  requireCatalogAdmin,
+  (req: Request, res: Response) => {
+    const animeSlug = String(req.params.animeSlug || '').trim();
+    const { seasonNumber, seasonTitle, episodeNumber, slug, title, date } = req.body || {};
+    if (
+      typeof slug !== 'string' ||
+      !slug.trim() ||
+      (typeof episodeNumber !== 'string' && typeof episodeNumber !== 'number')
+    ) {
+      return res
+        .status(400)
+        .json({ error: 'Both "slug" and "episodeNumber" are required.' });
+    }
+    const saved = upsertEpisodeRecord(animeSlug, {
+      seasonNumber: Number(seasonNumber) || 1,
+      seasonTitle,
+      episodeNumber: String(episodeNumber),
+      slug,
+      title,
+      date,
+    });
+    if (!saved) {
+      return res.status(404).json({
+        error: `Anime "${animeSlug}" not found in catalog. Create the anime record first.`,
+      });
+    }
+    return res.status(201).json(saved);
+  }
+);
+
+app.post(
+  '/api/providers/episodes/:episodeSlug/sources',
+  requireCatalogAdmin,
+  (req: Request, res: Response) => {
+    const episodeSlug = String(req.params.episodeSlug || '').trim();
+    const {
+      id,
+      serverSlot,
+      label,
+      name,
+      audioLanguage,
+      subtitleType,
+      provider,
+      assetId,
+      playbackId,
+      streamType,
+      tracks,
+      intro,
+      outro,
+      poster,
+      enabled,
+    } = req.body || {};
+
+    if (!VALID_PROVIDERS.has(provider)) {
+      return res.status(400).json({
+        error:
+          'Invalid "provider". Allowed values: mux, cloudflare_stream, cloudfront_s3, custom_hls, direct.',
+      });
+    }
+    if (!VALID_SLOTS.has(serverSlot)) {
+      return res.status(400).json({
+        error: 'Invalid "serverSlot". Allowed values: omega, moon, extra.',
+      });
+    }
+    if (!VALID_AUDIO.has(audioLanguage)) {
+      return res.status(400).json({
+        error: 'Invalid "audioLanguage". Allowed values: sub, dub.',
+      });
+    }
+    if (!VALID_SUBTYPES.has(subtitleType)) {
+      return res.status(400).json({
+        error: 'Invalid "subtitleType". Allowed values: softsub, hardsub, none.',
+      });
+    }
+    if (typeof assetId !== 'string' || !assetId.trim()) {
+      return res.status(400).json({ error: '"assetId" string is required.' });
+    }
+    if (provider === 'direct' && !isSafeExternalUrl(assetId.trim())) {
+      return res.status(400).json({
+        error: 'Direct provider assetId must be a valid public HTTP(S) URL.',
+      });
+    }
+
+    const saved = upsertEpisodeSource(episodeSlug, {
+      id,
+      serverSlot,
+      label,
+      name,
+      audioLanguage,
+      subtitleType,
+      provider,
+      assetId,
+      playbackId,
+      streamType,
+      tracks,
+      intro,
+      outro,
+      poster,
+      enabled,
+    });
+    if (!saved) {
+      return res.status(404).json({
+        error: `Episode "${episodeSlug}" not found in catalog. Create the episode record first.`,
+      });
+    }
+    return res.status(201).json(saved);
+  }
+);
+
+app.delete(
+  '/api/providers/episodes/:episodeSlug/sources/:sourceId',
+  requireCatalogAdmin,
+  (req: Request, res: Response) => {
+    const ok = deleteEpisodeSource(
+      String(req.params.episodeSlug || ''),
+      String(req.params.sourceId || '')
+    );
+    if (!ok) {
+      return res.status(404).json({ error: 'Episode or source not found.' });
+    }
+    return res.json({ deleted: true });
+  }
+);
+
+app.get('/api/providers/validate', async (req: Request, res: Response) => {
+  const episodeSlug = String(req.query.episodeSlug || '').trim();
+  const sourceId = String(req.query.sourceId || '').trim();
+  if (!episodeSlug || !sourceId) {
+    return res.status(400).json({ error: 'episodeSlug and sourceId query params required.' });
+  }
+  const found = findSourceById(episodeSlug, sourceId);
+  if (!found) {
+    return res.status(404).json({ error: 'Source mapping not found.', code: 'ASSET_NOT_FOUND' });
+  }
+  const resolved = await resolveAuthorizedProviderSource(found.source);
+  if (!resolved.ok) {
+    return res.status(resolved.status).json(resolved);
+  }
+  return res.json({
+    ok: true,
+    episodeSlug,
+    sourceId,
+    provider: resolved.stream.provider,
+    type: resolved.stream.type,
+    verifiedPlayable: resolved.stream.verifiedPlayable,
+    upstreamStatus: resolved.stream.upstreamStatus,
+    expiresAt: resolved.stream.expiresAt,
+  });
 });
 
 // 6c. HLS Playlist, MPEG-TS Segment, and VTT Subtitle Proxy (eliminates CORS/Referer blocks & ads)
@@ -773,20 +1592,34 @@ app.get('/api/proxy/hls', async (req: Request, res: Response) => {
 
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), 15000);
+  const abortOnClientClose = () => {
+    if (!res.writableEnded) {
+      controller.abort();
+    }
+  };
+  res.on('close', abortOnClientClose);
+
+  res.setHeader('Access-Control-Allow-Origin', '*');
 
   try {
+    const upstreamHeaders: Record<string, string> = {
+      'User-Agent':
+        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+      Referer: `${originHeader}/`,
+      Origin: originHeader,
+      Accept: '*/*',
+    };
+    if (typeof req.headers.range === 'string' && req.headers.range) {
+      upstreamHeaders.Range = req.headers.range;
+    }
+
     const upstream = await fetch(targetUrl, {
-      headers: {
-        'User-Agent':
-          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
-        Referer: `${originHeader}/`,
-        Origin: originHeader,
-      },
+      headers: upstreamHeaders,
       signal: controller.signal,
     });
     clearTimeout(timeoutId);
 
-    if (!upstream.ok) {
+    if (!upstream.ok && upstream.status !== 206) {
       return res.status(upstream.status).send('Upstream media fetch failed');
     }
 
@@ -797,6 +1630,13 @@ app.get('/api/proxy/hls', async (req: Request, res: Response) => {
       contentType.includes('m3u');
 
     res.setHeader('Access-Control-Allow-Origin', '*');
+    if (upstream.status === 206) {
+      res.status(206);
+      const contentRange = upstream.headers.get('content-range');
+      if (contentRange) res.setHeader('Content-Range', contentRange);
+    }
+    const acceptRanges = upstream.headers.get('accept-ranges');
+    if (acceptRanges) res.setHeader('Accept-Ranges', acceptRanges);
 
     if (isPlaylist) {
       const text = await upstream.text();
@@ -845,10 +1685,12 @@ app.get('/api/proxy/hls', async (req: Request, res: Response) => {
       const reader = upstream.body.getReader();
       let clientClosed = false;
       const onClose = () => {
-        clientClosed = true;
-        reader.cancel().catch(() => {});
+        if (!res.writableEnded) {
+          clientClosed = true;
+          reader.cancel().catch(() => {});
+        }
       };
-      req.on('close', onClose);
+      res.on('close', onClose);
 
       try {
         const first = await reader.read();
@@ -885,7 +1727,7 @@ app.get('/api/proxy/hls', async (req: Request, res: Response) => {
         }
         return res.end();
       } finally {
-        req.off('close', onClose);
+        res.off('close', onClose);
       }
     }
 
@@ -900,7 +1742,12 @@ app.get('/api/proxy/hls', async (req: Request, res: Response) => {
   } catch (err: any) {
     clearTimeout(timeoutId);
     if (res.headersSent) return res.end();
+    if (err?.name === 'AbortError') {
+      return res.status(504).send('Media proxy timed out');
+    }
     return res.status(502).send('Media proxy error');
+  } finally {
+    res.off('close', abortOnClientClose);
   }
 });
 
@@ -1126,12 +1973,16 @@ app.get('/api/proxy-image', async (req: Request, res: Response) => {
   }
 
   try {
-    const response = await fetch(imageUrl, {
-      headers: {
-        'Referer': GOGO_BASE,
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko)',
+    const response = await fetchWithTimeout(
+      imageUrl,
+      {
+        headers: {
+          'Referer': GOGO_BASE,
+          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko)',
+        },
       },
-    });
+      8000
+    );
 
     if (!response.ok) {
       return res.status(response.status).send('Failed to fetch image');
@@ -1148,14 +1999,71 @@ app.get('/api/proxy-image', async (req: Request, res: Response) => {
   }
 });
 
+// Global Express error handler so API errors never crash the server
+app.use((err: any, _req: Request, res: Response, _next: any) => {
+  console.error('Server error:', err?.message || err);
+  if (res.headersSent) return;
+  return res.status(500).json({ error: 'Internal server error' });
+});
+
 // Mount Vite middleware in development or serve static in production
 async function startServer() {
   if (!isProd) {
+    // Prevent @vite/client from opening a failing HMR WebSocket in proxied dev environments
+    // while preserving all runtime exports (including CSS style injection).
+    app.get('/@vite/client', (_req: Request, res: Response) => {
+      res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-store');
+      return res.send(`
+const sheets = new Map();
+export function updateStyle(id, content) {
+  let style = sheets.get(id);
+  if (!style) {
+    style = document.createElement('style');
+    style.setAttribute('type', 'text/css');
+    style.setAttribute('data-vite-dev-id', id);
+    document.head.appendChild(style);
+    sheets.set(id, style);
+  }
+  style.textContent = content;
+}
+export function removeStyle(id) {
+  const style = sheets.get(id);
+  if (style) {
+    style.remove();
+    sheets.delete(id);
+  }
+}
+export function createHotContext() {
+  return {
+    data: {},
+    accept() {},
+    acceptExports() {},
+    dispose() {},
+    prune() {},
+    invalidate() {},
+    decline() {},
+    on() {},
+    off() {},
+    send() {},
+  };
+}
+export function injectQuery(url, queryToInject) {
+  if (url[0] !== '.' && url[0] !== '/') return url;
+  const pathname = url.replace(/[?#].*$/, '');
+  const { search, hash } = new URL(url, 'http://vite.dev');
+  return pathname + '?' + queryToInject + (search ? '&' + search.slice(1) : '') + (hash || '');
+}
+export class ErrorOverlay extends HTMLElement {}
+`);
+    });
+
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: {
         middlewareMode: true,
-        hmr: process.env.DISABLE_HMR !== 'true',
+        hmr: false,
+        ws: false,
       },
       appType: 'spa',
     });

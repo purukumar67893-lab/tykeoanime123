@@ -17,6 +17,7 @@ export interface AnimeEpisode {
   sub?: string;
   href: string;
   slug: string;
+  seasonNumber?: number;
 }
 
 export interface AnimeDetails {
@@ -38,10 +39,27 @@ export interface AnimeDetails {
 }
 
 export interface VideoServer {
+  id?: string;
+  label?: string;
   name: string;
+  category?: 'sub' | 'dub' | 'hardsub';
+  serverSlot?: 'omega' | 'moon' | 'extra';
+  audioLanguage?: 'sub' | 'dub';
+  subtitleType?: 'softsub' | 'hardsub' | 'none';
+  provider?: 'mux' | 'cloudflare_stream' | 'cloudfront_s3' | 'custom_hls' | 'direct';
+  assetId?: string;
+  seasonNumber?: number;
   url: string;
+  episodeSlug?: string;
   fallbackUrl?: string;
   isDefault?: boolean;
+  isDistinct?: boolean;
+}
+
+export interface ServerGroups {
+  sub: VideoServer[];
+  dub: VideoServer[];
+  hardSub: VideoServer[];
 }
 
 export interface SubtitleTrack {
@@ -52,9 +70,18 @@ export interface SubtitleTrack {
 }
 
 export interface ResolvedStream {
-  type: 'hls' | 'iframe';
+  type: 'hls' | 'mp4' | 'iframe';
   hlsUrl?: string;
+  fallbackHlsUrl?: string;
+  videoUrl?: string;
   iframeUrl?: string;
+  streamMode?: 'proxy' | 'direct';
+  proxyReachable?: boolean;
+  verifiedPlayable?: boolean;
+  upstreamStatus?: number;
+  provider?: 'mux' | 'cloudflare_stream' | 'cloudfront_s3' | 'custom_hls' | 'direct';
+  assetId?: string;
+  expiresAt?: string;
   tracks?: SubtitleTrack[];
   intro?: { start: number; end: number } | null;
   outro?: { start: number; end: number } | null;
@@ -64,9 +91,19 @@ export interface ResolvedStream {
 export interface EpisodeDetails {
   title: string;
   slug: string;
+  episodeId?: string;
+  animeId?: string;
+  seasonNumber?: number;
+  episodeNumber?: string;
+  subType?: 'sub' | 'dub' | string;
+  sourceOrigin?: 'authorized_provider' | 'upstream_mirror';
+  providerConfigured?: boolean;
+  counterpartSlug?: string;
   href: string;
   currentEmbed: string;
   servers: VideoServer[];
+  serverGroups?: ServerGroups;
+  catalogEpisodes?: AnimeEpisode[];
   prevEpisode: { href: string; slug: string } | null;
   nextEpisode: { href: string; slug: string } | null;
   series: { href: string; slug: string; title: string } | null;
@@ -81,6 +118,8 @@ export interface WatchHistoryItem {
   episodeTitle: string;
   watchedAt: number; // timestamp
   progressPercent?: number;
+  progressSeconds?: number;
+  durationSeconds?: number;
 }
 
 export interface BookmarkItem {

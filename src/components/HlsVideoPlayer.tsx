@@ -5,14 +5,21 @@ import { SubtitleTrack } from '../types/anime';
 
 interface HlsVideoPlayerProps {
   hlsUrl: string;
+  streamType?: 'hls' | 'mp4';
   tracks?: SubtitleTrack[];
   intro?: { start: number; end: number } | null;
   outro?: { start: number; end: number } | null;
   poster?: string;
   autoplay?: boolean;
   autoSkip?: boolean;
+  initialTime?: number;
+  onProgress?: (currentTime: number, duration: number) => void;
   onEnded?: () => void;
-  onFatalError?: () => void;
+  onFatalError?: (reason?: string) => void;
+  onRetry?: () => void;
+  alternativeServerName?: string;
+  onSwitchServer?: () => void;
+  errorNote?: string | null;
 }
 
 interface QualityLevel {
@@ -20,21 +27,71 @@ interface QualityLevel {
   label: string;
 }
 
+const INITIAL_LOAD_TIMEOUT_MS = 15000;
+const STALL_TIMEOUT_MS = 18000;
+const MAX_NETWORK_RETRIES = 2;
+const MAX_MEDIA_RETRIES = 2;
+
 export const HlsVideoPlayer: React.FC<HlsVideoPlayerProps> = ({
   hlsUrl,
+  streamType = 'hls',
   tracks = [],
   intro,
   outro,
   poster,
   autoplay = true,
   autoSkip = false,
+  initialTime = 0,
+  onProgress,
   onEnded,
   onFatalError,
+  onRetry,
+  alternativeServerName,
+  onSwitchServer,
+  errorNote,
 }) => {
   const videoRef = useRef<HTMLVideoElement>(null);
   const hlsRef = useRef<Hls | null>(null);
   const autoSkippedIntroRef = useRef(false);
   const autoSkippedOutroRef = useRef(false);
+  const appliedInitialTimeRef = useRef(false);
+  const lastProgressSavedRef = useRef(0);
+  const loadTimerRef = useRef<number | null>(null);
+  const stallTimerRef = useRef<number | null>(null);
+  const fatalReportedRef = useRef(false);
+  const isReadyRef = useRef(false);
+
+  // Keep dynamic props in refs so toggling Autoplay/AutoSkip never tears down the HLS player
+  const autoplayRef = useRef(autoplay);
+  const autoSkipRef = useRef(autoSkip);
+  const initialTimeRef = useRef(initialTime);
+  const onProgressRef = useRef(onProgress);
+  const onEndedRef = useRef(onEnded);
+  const onFatalErrorRef = useRef(onFatalError);
+
+  useEffect(() => {
+    autoplayRef.current = autoplay;
+  }, [autoplay]);
+
+  useEffect(() => {
+    autoSkipRef.current = autoSkip;
+  }, [autoSkip]);
+
+  useEffect(() => {
+    initialTimeRef.current = initialTime;
+  }, [initialTime]);
+
+  useEffect(() => {
+    onProgressRef.current = onProgress;
+  }, [onProgress]);
+
+  useEffect(() => {
+    onEndedRef.current = onEnded;
+  }, [onEnded]);
+
+  useEffect(() => {
+    onFatalErrorRef.current = onFatalError;
+  }, [onFatalError]);
 
   const [levels, setLevels] = useState<QualityLevel[]>([]);
   const [currentLevel, setCurrentLevel] = useState<number>(-1);
@@ -49,6 +106,48 @@ export const HlsVideoPlayer: React.FC<HlsVideoPlayerProps> = ({
     (t) => t.file && t.kind !== 'thumbnails' && !t.file.includes('sprite')
   );
 
+  const clearTimers = () => {
+    if (loadTimerRef.current !== null) {
+      window.clearTimeout(loadTimerRef.current);
+      loadTimerRef.current = null;
+    }
+    if (stallTimerRef.current !== null) {
+      window.clearTimeout(stallTimerRef.current);
+      stallTimerRef.current = null;
+    }
+  };
+
+  const cleanupMediaElement = (video: HTMLVideoElement | null) => {
+    if (hlsRef.current) {
+      try {
+        hlsRef.current.stopLoad();
+        hlsRef.current.destroy();
+      } catch {
+        // ignore cleanup error
+      }
+      hlsRef.current = null;
+    }
+    if (video) {
+      try {
+        video.pause();
+        video.removeAttribute('src');
+        video.load();
+      } catch {
+        // ignore cleanup error
+      }
+    }
+  };
+
+  const failPlayback = (message: string) => {
+    if (fatalReportedRef.current) return;
+    fatalReportedRef.current = true;
+    clearTimers();
+    cleanupMediaElement(videoRef.current);
+    setIsBuffering(false);
+    setPlaybackError(message);
+    onFatalErrorRef.current?.(message);
+  };
+
   // Pick default English subtitle if available
   useEffect(() => {
     if (captionTracks.length === 0) {
@@ -59,7 +158,7 @@ export const HlsVideoPlayer: React.FC<HlsVideoPlayerProps> = ({
       (t) => t.default || t.label.toLowerCase().includes('english')
     );
     setSelectedSubtitle(defaultIdx >= 0 ? defaultIdx : 0);
-  }, [hlsUrl, tracks.length]);
+  }, [hlsUrl, captionTracks.length]);
 
   // Reset auto-skip flags per stream
   useEffect(() => {
@@ -67,26 +166,77 @@ export const HlsVideoPlayer: React.FC<HlsVideoPlayerProps> = ({
     autoSkippedOutroRef.current = false;
   }, [hlsUrl]);
 
-  // Attach HLS stream to native HTML5 <video> (100% ad-free & sandbox-free)
+  // Attach HLS or direct MP4 stream to native HTML5 <video>
   useEffect(() => {
     const video = videoRef.current;
     if (!video || !hlsUrl) return;
+
+    fatalReportedRef.current = false;
+    isReadyRef.current = false;
+    appliedInitialTimeRef.current = false;
+    lastProgressSavedRef.current = 0;
+    clearTimers();
+    cleanupMediaElement(video);
 
     setIsBuffering(true);
     setPlaybackError(null);
     setLevels([]);
     setCurrentLevel(-1);
+    setCurrentTime(0);
 
-    let hls: Hls | null = null;
+    // Hard timeout so the player can never spin forever
+    loadTimerRef.current = window.setTimeout(() => {
+      if (!isReadyRef.current && !fatalReportedRef.current) {
+        failPlayback('Video loading timed out. Try retrying or switching servers.');
+      }
+    }, INITIAL_LOAD_TIMEOUT_MS);
+
+    const markReady = () => {
+      isReadyRef.current = true;
+      if (loadTimerRef.current !== null) {
+        window.clearTimeout(loadTimerRef.current);
+        loadTimerRef.current = null;
+      }
+      if (stallTimerRef.current !== null) {
+        window.clearTimeout(stallTimerRef.current);
+        stallTimerRef.current = null;
+      }
+      setIsBuffering(false);
+    };
+
+    const isDirectMp4 =
+      streamType === 'mp4' || hlsUrl.toLowerCase().split('?')[0].endsWith('.mp4');
+
+    if (isDirectMp4) {
+      video.src = hlsUrl;
+      video.load();
+      if (autoplayRef.current) {
+        video.play().catch(() => {
+          // Autoplay blocked by browser policy; user can press play
+        });
+      }
+      return () => {
+        clearTimers();
+        cleanupMediaElement(video);
+      };
+    }
+
     let networkRetries = 0;
+    let mediaRetries = 0;
 
     if (Hls.isSupported()) {
-      hls = new Hls({
+      const hls = new Hls({
         enableWorker: true,
         lowLatencyMode: false,
         maxBufferLength: 30,
         maxMaxBufferLength: 60,
         startLevel: -1,
+        manifestLoadingTimeOut: 10000,
+        manifestLoadingMaxRetry: 1,
+        levelLoadingTimeOut: 10000,
+        levelLoadingMaxRetry: 1,
+        fragLoadingTimeOut: 15000,
+        fragLoadingMaxRetry: 2,
       });
       hlsRef.current = hls;
 
@@ -94,7 +244,8 @@ export const HlsVideoPlayer: React.FC<HlsVideoPlayerProps> = ({
       hls.attachMedia(video);
 
       hls.on(Hls.Events.MANIFEST_PARSED, (_event, data) => {
-        setIsBuffering(false);
+        if (fatalReportedRef.current) return;
+        markReady();
         const parsedLevels: QualityLevel[] = data.levels
           .map((lvl, idx) => ({
             index: idx,
@@ -106,52 +257,71 @@ export const HlsVideoPlayer: React.FC<HlsVideoPlayerProps> = ({
             return bh - ah;
           });
         setLevels(parsedLevels);
-        if (autoplay) {
+        if (autoplayRef.current) {
           video.play().catch(() => {
             // Autoplay blocked by browser policy; user can press play
           });
         }
       });
 
+      hls.on(Hls.Events.FRAG_BUFFERED, () => {
+        if (!fatalReportedRef.current) markReady();
+      });
+
       hls.on(Hls.Events.ERROR, (_event, data) => {
-        if (!data.fatal) return;
-        if (data.type === Hls.ErrorTypes.NETWORK_ERROR && networkRetries < 2) {
-          networkRetries += 1;
-          hls?.startLoad();
-        } else if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
-          hls?.recoverMediaError();
-        } else {
-          setIsBuffering(false);
-          setPlaybackError('Stream interrupted. Try switching servers or reloading.');
-          onFatalError?.();
+        if (fatalReportedRef.current || !data.fatal) return;
+
+        const httpStatus = data.response?.code;
+        if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
+          // Do not retry permanent HTTP errors (403/404/410)
+          if (httpStatus && (httpStatus === 403 || httpStatus === 404 || httpStatus === 410)) {
+            failPlayback(`Video stream unavailable (HTTP ${httpStatus}).`);
+            return;
+          }
+          if (networkRetries < MAX_NETWORK_RETRIES) {
+            networkRetries += 1;
+            hls.startLoad();
+            return;
+          }
+          failPlayback('Network error while loading the video stream.');
+          return;
         }
+
+        if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
+          if (mediaRetries < MAX_MEDIA_RETRIES) {
+            mediaRetries += 1;
+            hls.recoverMediaError();
+            return;
+          }
+          failPlayback('Video playback failed due to a media decoding error.');
+          return;
+        }
+
+        failPlayback('Stream interrupted. Try retrying or switching servers.');
       });
     } else if (video.canPlayType('application/vnd.apple.mpegurl')) {
       video.src = hlsUrl;
+      video.load();
       const onLoaded = () => {
-        setIsBuffering(false);
-        if (autoplay) video.play().catch(() => {});
-      };
-      const onErr = () => {
-        setIsBuffering(false);
-        setPlaybackError('Unable to load HLS stream.');
-        onFatalError?.();
+        if (fatalReportedRef.current) return;
+        markReady();
+        if (autoplayRef.current) video.play().catch(() => {});
       };
       video.addEventListener('loadedmetadata', onLoaded);
-      video.addEventListener('error', onErr);
       return () => {
         video.removeEventListener('loadedmetadata', onLoaded);
-        video.removeEventListener('error', onErr);
+        clearTimers();
+        cleanupMediaElement(video);
       };
     } else {
-      setPlaybackError('HLS playback is not supported in this browser.');
+      failPlayback('HLS playback is not supported in this browser.');
     }
 
     return () => {
-      if (hls) hls.destroy();
-      hlsRef.current = null;
+      clearTimers();
+      cleanupMediaElement(video);
     };
-  }, [hlsUrl, autoplay]);
+  }, [hlsUrl, streamType]);
 
   // Sync active subtitle track with <video> textTracks
   useEffect(() => {
@@ -173,8 +343,20 @@ export const HlsVideoPlayer: React.FC<HlsVideoPlayerProps> = ({
 
   const handleTimeUpdate = (t: number) => {
     setCurrentTime(t);
+    if (stallTimerRef.current !== null) {
+      window.clearTimeout(stallTimerRef.current);
+      stallTimerRef.current = null;
+    }
     const video = videoRef.current;
-    if (!video || !autoSkip) return;
+    if (!video) return;
+
+    // Throttled progress persistence for Resume Watching (~every 5s)
+    if (onProgressRef.current && video.duration > 0 && Math.abs(t - lastProgressSavedRef.current) >= 5) {
+      lastProgressSavedRef.current = t;
+      onProgressRef.current(t, video.duration);
+    }
+
+    if (!autoSkipRef.current) return;
 
     if (
       intro &&
@@ -195,6 +377,56 @@ export const HlsVideoPlayer: React.FC<HlsVideoPlayerProps> = ({
       autoSkippedOutroRef.current = true;
       video.currentTime = outro.end;
     }
+  };
+
+  const handleBufferingStart = () => {
+    if (fatalReportedRef.current) return;
+    setIsBuffering(true);
+    if (isReadyRef.current && stallTimerRef.current === null) {
+      stallTimerRef.current = window.setTimeout(() => {
+        if (!fatalReportedRef.current && videoRef.current && !videoRef.current.paused) {
+          failPlayback('Video playback stalled. Please retry or switch servers.');
+        }
+      }, STALL_TIMEOUT_MS);
+    }
+  };
+
+  const handlePlaybackReady = () => {
+    if (fatalReportedRef.current) return;
+    isReadyRef.current = true;
+    clearTimers();
+    setIsBuffering(false);
+    const video = videoRef.current;
+    if (
+      video &&
+      !appliedInitialTimeRef.current &&
+      initialTimeRef.current > 5 &&
+      Number.isFinite(video.duration) &&
+      initialTimeRef.current < video.duration - 15
+    ) {
+      appliedInitialTimeRef.current = true;
+      try {
+        video.currentTime = initialTimeRef.current;
+      } catch {
+        // ignore seek before ready
+      }
+    }
+  };
+
+  const handleVideoError = () => {
+    if (fatalReportedRef.current) return;
+    const mediaErr = videoRef.current?.error;
+    // Ignore abort errors caused by switching sources
+    if (mediaErr?.code === MediaError.MEDIA_ERR_ABORTED) return;
+    const msg =
+      mediaErr?.code === MediaError.MEDIA_ERR_NETWORK
+        ? 'Network error while downloading the video.'
+        : mediaErr?.code === MediaError.MEDIA_ERR_DECODE
+          ? 'Video decoding failed for this stream.'
+          : mediaErr?.code === MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED
+            ? 'This video format or source is not supported or unavailable.'
+            : 'Unable to play this video stream.';
+    failPlayback(msg);
   };
 
   const inIntro =
@@ -220,13 +452,22 @@ export const HlsVideoPlayer: React.FC<HlsVideoPlayerProps> = ({
         ref={videoRef}
         controls
         playsInline
-        crossOrigin="anonymous"
+        crossOrigin={captionTracks.length > 0 ? 'anonymous' : undefined}
         poster={poster}
-        onWaiting={() => setIsBuffering(true)}
-        onPlaying={() => setIsBuffering(false)}
-        onCanPlay={() => setIsBuffering(false)}
+        onWaiting={handleBufferingStart}
+        onStalled={handleBufferingStart}
+        onPlaying={handlePlaybackReady}
+        onCanPlay={handlePlaybackReady}
+        onLoadedData={handlePlaybackReady}
+        onPause={() => {
+          if (stallTimerRef.current !== null) {
+            window.clearTimeout(stallTimerRef.current);
+            stallTimerRef.current = null;
+          }
+        }}
+        onError={handleVideoError}
         onTimeUpdate={(e) => handleTimeUpdate(e.currentTarget.currentTime)}
-        onEnded={() => onEnded?.()}
+        onEnded={() => onEndedRef.current?.()}
         className="h-full w-full bg-black object-contain"
       >
         {captionTracks.map((track, idx) => (
@@ -249,9 +490,32 @@ export const HlsVideoPlayer: React.FC<HlsVideoPlayerProps> = ({
 
       {/* Playback error overlay */}
       {playbackError && (
-        <div className="absolute inset-0 flex flex-col items-center justify-center bg-black/85 p-6 text-center">
+        <div className="absolute inset-0 z-10 flex flex-col items-center justify-center bg-black/85 p-6 text-center">
           <AlertCircle className="mb-2 h-10 w-10 text-rose-400" />
-          <p className="text-sm font-medium text-white/85">{playbackError}</p>
+          <p className="text-sm font-medium text-white/85 max-w-md">{playbackError}</p>
+          {errorNote && (
+            <p className="mt-1.5 text-xs text-white/50 max-w-md">{errorNote}</p>
+          )}
+          <div className="mt-4 flex flex-wrap items-center justify-center gap-2.5">
+            {onRetry && (
+              <button
+                type="button"
+                onClick={onRetry}
+                className="rounded-full bg-white px-6 py-2 text-xs font-bold text-black hover:bg-white/90 cursor-pointer"
+              >
+                Retry Stream
+              </button>
+            )}
+            {alternativeServerName && onSwitchServer && (
+              <button
+                type="button"
+                onClick={onSwitchServer}
+                className="rounded-full border border-white/15 bg-white/10 px-5 py-2 text-xs font-bold text-white hover:bg-white/20 cursor-pointer"
+              >
+                Switch to {alternativeServerName}
+              </button>
+            )}
+          </div>
         </div>
       )}
 
